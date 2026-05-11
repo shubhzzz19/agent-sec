@@ -1,0 +1,40 @@
+# k8s/network-policy-agent.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: llm-agent-egress-policy
+  namespace: agents
+spec:
+  podSelector:
+    matchLabels:
+      role: llm-agent
+  policyTypes:
+    - Egress
+  egress:
+    # Only these internal services
+    - to:
+        - podSelector:
+            matchLabels:
+              app: opa-sidecar
+      ports:
+        - port: 8181
+    - to:
+        - podSelector:
+            matchLabels:
+              app: kafka
+      ports:
+        - port: 9093
+    - to:
+        - podSelector:
+            matchLabels:
+              app: redis
+      ports:
+        - port: 6379
+    # Approved external egress ONLY via the proxy
+    - to:
+        - podSelector:
+            matchLabels:
+              app: agent-egress-proxy
+      ports:
+        - port: 3128
+    # Block everything else — including direct internet access

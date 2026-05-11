@@ -1,0 +1,237 @@
+# All K8s resources needed for production agent security enforcement.
+# Apply with: kubectl apply -f k8s/agent-security.yaml -n agents
+
+---
+# NetworkPolicy: agent pods may ONLY talk to the egress proxy + internal services.
+# All direct internet access is blocked at the network layer — independent of Python code.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: llm-agent-egress-policy
+  namespace: agents
+spec:
+  podSelector:
+    matchLabels:
+      role: llm-agent
+  policyTypes:
+    - Egress
+    - Ingress
+  ingress:
+    # Only the API gateway may reach agents
+    - from:
+        - podSelector:
+            matchLabels:
+              app: api-gateway
+      ports:
+        - port: 8080
+  egress:
+    # OPA sidecar
+    - to:
+        - podSelector:
+            matchLabels:
+              app: opa-sidecar
+      ports:
+        - port: 8181
+    # Kafka
+    - to:
+        - podSelector:
+            matchLabels:
+              app: kafka
+      ports:
+        - port: 9093
+    # Redis
+    - to:
+        - podSelector:
+            matchLabels:
+              app: redis
+      ports:
+        - port: 6379
+    # Egress proxy (Squid/mitmproxy) — ALL external HTTP MUST go through this
+    - to:
+        - podSelector:
+            matchLabels:
+              app: agent-egress-proxy
+      ports:
+        - port: 3128
+    # DNS
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+
+---
+# PodDisruptionBudget: don't take down all OPA sidecars at once during upgrades
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: opa-sidecar-pdb
+  namespace: agents
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: opa-sidecar
+
+---
+# OPA Sidecar Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opa-sidecar
+  namespace: agents
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: opa-sidecar
+  template:
+    metadata:
+      labels:
+        app: opa-sidecar
+    spec:
+      containers:
+        - name: opa
+          image: openpolicyagent/opa:latest-static
+          args:
+            - run
+            - --server
+            - --addr=:8181
+            - --tls-cert-file=/certs/tls.crt
+            - --tls-private-key-file=/certs/tls.key
+            - --authentication=tls
+            - --log-format=json
+            - /policies
+          ports:
+            - containerPort: 8181
+          volumeMounts:
+            - name: policies
+              mountPath: /policies
+              readOnly: true
+            - name: tls-certs
+              mountPath: /certs
+              readOnly: true
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /health?bundles
+              port: 8181
+              scheme: HTTPS
+            initialDelaySeconds: 5
+            periodSeconds: 10
+      volumes:
+        - name: policies
+          configMap:
+            name: opa-policies
+        - name: tls-certs
+          secret:
+            secretName: opa-tls-certs
+
+---
+# Agent Deployment — security-hardened pod spec
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-agent
+  namespace: agents
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      role: llm-agent
+  template:
+    metadata:
+      labels:
+        role: llm-agent
+      annotations:
+        # Falco needs this annotation to correlate pod with workload
+        security.falco.io/workload: llm-agent
+    spec:
+      serviceAccountName: llm-agent-sa
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: your-registry/llm-agent:latest
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: SESSION_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: agent-secrets
+                  key: redis-url
+            - name: SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: agent-secrets
+                  key: memory-signing-key
+            - name: VT_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: agent-secrets
+                  key: virustotal-api-key
+          volumeMounts:
+            - name: agent-certs
+              mountPath: /etc/agent-security/certs
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: 2000m
+              memory: 2Gi
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            initialDelaySeconds: 5
+      volumes:
+        - name: agent-certs
+          secret:
+            secretName: agent-tls-certs
+        - name: tmp
+          emptyDir: {}
+      # cert-manager issues certificates for each agent pod
+      initContainers:
+        - name: cert-init
+          image: your-registry/cert-init:latest
+          command: ["/usr/bin/cert-init", "--agent-id=$(POD_NAME)", "--output=/etc/agent-security/certs"]
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          volumeMounts:
+            - name: agent-certs
+              mountPath: /etc/agent-security/certs

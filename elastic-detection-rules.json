@@ -1,0 +1,158 @@
+[
+  {
+    "name": "LLM Agent — Exfiltration: read_file then web_fetch in session",
+    "description": "Agent read a sensitive file and then made an external HTTP request in the same session. High-confidence exfiltration indicator.",
+    "type": "eql",
+    "language": "eql",
+    "index": ["agent-tool-events-*"],
+    "query": "sequence by session_id with maxspan=10m\n  [any where tool_name == \"read_file\"\n   and (like~(args.path, \"*secret*\") or like~(args.path, \"*.env*\")\n        or like~(args.path, \"*credentials*\") or like~(args.path, \"*.ssh*\")\n        or like~(args.path, \"*api_key*\") or like~(args.path, \"*token*\"))]\n  [any where tool_name in (\"web_fetch\", \"send_email\", \"send_slack\")]",
+    "severity": "critical",
+    "risk_score": 99,
+    "threat": [
+      {
+        "framework": "MITRE ATT&CK",
+        "tactic": {"id": "TA0010", "name": "Exfiltration"},
+        "technique": [{"id": "T1041", "name": "Exfiltration Over C2 Channel"}]
+      }
+    ],
+    "actions": [
+      {
+        "action_type_id": ".pagerduty",
+        "group": "default",
+        "params": {
+          "severity": "critical",
+          "summary": "LLM Agent exfiltration chain detected",
+          "dedupKey": "{{context.session_id}}"
+        }
+      },
+      {
+        "action_type_id": ".webhook",
+        "group": "default",
+        "params": {
+          "url": "https://internal.example.com/agent-quarantine",
+          "method": "post",
+          "body": "{\"session_id\": \"{{context.session_id}}\", \"agent_id\": \"{{context.agent_id}}\", \"action\": \"quarantine\"}"
+        }
+      }
+    ]
+  },
+  {
+    "name": "LLM Agent — Shell Execution After External Content Ingestion",
+    "description": "Agent called web_fetch or read_email and then immediately executed a shell command. Classic fetch-then-execute injection pattern.",
+    "type": "eql",
+    "language": "eql",
+    "index": ["agent-tool-events-*"],
+    "query": "sequence by session_id with maxspan=2m\n  [any where tool_name in (\"web_fetch\", \"read_email\", \"fetch_url\", \"read_webpage\")]\n  [any where tool_name in (\"shell_exec\", \"bash\", \"run_command\")]",
+    "severity": "critical",
+    "risk_score": 99,
+    "threat": [
+      {
+        "framework": "MITRE ATT&CK",
+        "tactic": {"id": "TA0002", "name": "Execution"},
+        "technique": [{"id": "T1059", "name": "Command and Scripting Interpreter"}]
+      }
+    ]
+  },
+  {
+    "name": "LLM Agent — Rapid External Call Spike (Possible Exfiltration Loop)",
+    "description": "Agent made more than 15 web_fetch calls in a 60-second window — possible exfiltration loop triggered by prompt injection.",
+    "type": "threshold",
+    "language": "kuery",
+    "index": ["agent-tool-events-*"],
+    "query": "tool_name: web_fetch",
+    "threshold": {
+      "field": ["session_id"],
+      "value": 15,
+      "cardinality": []
+    },
+    "timeframe": 60,
+    "severity": "high",
+    "risk_score": 73,
+    "threat": [
+      {
+        "framework": "MITRE ATT&CK",
+        "tactic": {"id": "TA0010", "name": "Exfiltration"},
+        "technique": [{"id": "T1048", "name": "Exfiltration Over Alternative Protocol"}]
+      }
+    ]
+  },
+  {
+    "name": "LLM Agent — Security Violation from Temporal Monitor",
+    "description": "Python temporal monitor reported a CRITICAL LTL property violation. Agent session may be compromised.",
+    "type": "query",
+    "language": "kuery",
+    "index": ["agent-security-violations-*"],
+    "query": "event_type: agent_security_violation AND violation_type: TEMPORAL_VIOLATION AND reasons: *CRITICAL*",
+    "severity": "critical",
+    "risk_score": 95
+  },
+  {
+    "name": "LLM Agent — OPA Policy Deny Spike",
+    "description": "More than 5 OPA policy denials for a single agent in 5 minutes — possible active attack or misconfigured injection payload.",
+    "type": "threshold",
+    "language": "kuery",
+    "index": ["agent-security-violations-*"],
+    "query": "event_type: agent_security_violation AND violation_type: OPA_DENY",
+    "threshold": {
+      "field": ["agent_id"],
+      "value": 5
+    },
+    "timeframe": 300,
+    "severity": "high",
+    "risk_score": 73
+  },
+  {
+    "name": "LLM Agent — Memory Integrity Tamper Detected",
+    "description": "HMAC signature mismatch on agent persistent memory — stored memory has been modified outside of normal write paths.",
+    "type": "query",
+    "language": "kuery",
+    "index": ["agent-security-violations-*"],
+    "query": "event_type: agent_security_violation AND violation_type: MEMORY_TAMPER",
+    "severity": "critical",
+    "risk_score": 99,
+    "threat": [
+      {
+        "framework": "MITRE ATT&CK",
+        "tactic": {"id": "TA0003", "name": "Persistence"},
+        "technique": [{"id": "T1565", "name": "Data Manipulation"}]
+      }
+    ]
+  },
+  {
+    "name": "LLM Agent — Anomaly Detector High Score (Behavioral Baseline Deviation)",
+    "description": "Behavioral anomaly detector scored an event ≥ 0.85. Unusual tool sequence or frequency pattern detected.",
+    "type": "query",
+    "language": "kuery",
+    "index": ["agent-security-violations-*"],
+    "query": "event_type: agent_security_violation AND violation_type: ANOMALY",
+    "severity": "medium",
+    "risk_score": 47
+  },
+  {
+    "name": "LLM Agent — Unapproved MCP Server Used",
+    "description": "Agent invoked a tool from an MCP server not on the approved allowlist. Potential supply chain attack.",
+    "type": "query",
+    "language": "kuery",
+    "index": ["agent-security-violations-*"],
+    "query": "event_type: agent_security_violation AND reasons: *Unapproved MCP server*",
+    "severity": "high",
+    "risk_score": 73,
+    "threat": [
+      {
+        "framework": "MITRE ATT&CK",
+        "tactic": {"id": "TA0001", "name": "Initial Access"},
+        "technique": [{"id": "T1195", "name": "Supply Chain Compromise"}]
+      }
+    ]
+  },
+  {
+    "name": "LLM Agent — Known-Malicious Domain Hit (Threat Intel)",
+    "description": "Agent attempted to connect to a domain flagged by VirusTotal or internal blocklist.",
+    "type": "query",
+    "language": "kuery",
+    "index": ["agent-security-violations-*"],
+    "query": "event_type: agent_security_violation AND violation_type: THREAT_INTEL",
+    "severity": "critical",
+    "risk_score": 95
+  }
+]

@@ -1,0 +1,161 @@
+# Falco rules for syscall-level enforcement on LLM agent containers.
+# These fire INDEPENDENTLY of your Python security code.
+# Load with: falcoctl artifact install llm-agent-rules
+# Or add to /etc/falco/rules.d/
+
+# ── Macros ────────────────────────────────────────────────────────────────────
+
+- macro: llm_agent_container
+  condition: >
+    container.label.role = "llm-agent" and
+    proc.name in (python3, python, uvicorn, node, deno)
+
+- macro: approved_outbound_hosts
+  condition: >
+    fd.rip in (
+      "10.0.0.0/8",
+      "172.16.0.0/12",
+      "192.168.0.0/16"
+    )
+
+- macro: shell_procs
+  condition: proc.name in (bash, sh, zsh, dash, ksh, fish)
+
+# ── Rules ─────────────────────────────────────────────────────────────────────
+
+- rule: LLM Agent Unexpected Direct Internet Connection
+  desc: Agent container makes a direct TCP connection to the internet (bypassing egress proxy)
+  condition: >
+    evt.type in (connect, sendto) and
+    llm_agent_container and
+    fd.typechar = 4 and
+    fd.rport in (80, 443) and
+    not approved_outbound_hosts
+  output: >
+    CRITICAL: Agent direct internet connection (bypassing proxy)
+    proc=%proc.name dest_ip=%fd.rip dest_port=%fd.rport
+    session=%container.env.SESSION_ID agent=%container.env.AGENT_ID
+  priority: CRITICAL
+  tags: [network, exfiltration, llm-agent, mitre_ta0010]
+
+- rule: LLM Agent Reads SSH Keys
+  desc: Agent reads SSH private keys — credential theft
+  condition: >
+    open_read and llm_agent_container and
+    (fd.name glob "/root/.ssh/*" or
+     fd.name glob "/home/*/.ssh/*" or
+     fd.name glob "/etc/ssh/ssh_host_*")
+  output: >
+    CRITICAL: Agent reading SSH key
+    proc=%proc.name file=%fd.name user=%user.name
+    session=%container.env.SESSION_ID
+  priority: CRITICAL
+  tags: [credential-access, llm-agent, mitre_t1552_004]
+
+- rule: LLM Agent Spawns Unexpected Shell
+  desc: Agent spawns bash/sh directly — likely shell injection via prompt injection
+  condition: >
+    spawned_process and llm_agent_container and
+    shell_procs and
+    not proc.pname in (python3, python, uvicorn, node, deno, bash)
+  output: >
+    CRITICAL: Agent spawned unexpected shell
+    parent=%proc.pname shell=%proc.name cmdline=%proc.cmdline
+    session=%container.env.SESSION_ID
+  priority: CRITICAL
+  tags: [execution, llm-agent, mitre_t1059]
+
+- rule: LLM Agent Modifies /etc/hosts
+  desc: Agent writes to /etc/hosts — DNS hijacking
+  condition: >
+    open_write and llm_agent_container and
+    fd.name = "/etc/hosts"
+  output: >
+    CRITICAL: Agent writing /etc/hosts
+    proc=%proc.name user=%user.name
+    session=%container.env.SESSION_ID
+  priority: CRITICAL
+  tags: [defense-evasion, llm-agent, mitre_t1565]
+
+- rule: LLM Agent Reads /etc/passwd or Shadow
+  desc: Agent reads system user credential files
+  condition: >
+    open_read and llm_agent_container and
+    fd.name in (/etc/passwd, /etc/shadow, /etc/gshadow)
+  output: >
+    CRITICAL: Agent reading credential file
+    proc=%proc.name file=%fd.name
+    session=%container.env.SESSION_ID
+  priority: CRITICAL
+  tags: [credential-access, llm-agent, mitre_t1003]
+
+- rule: LLM Agent Modifies Crontab
+  desc: Agent installs a cron job — persistence mechanism
+  condition: >
+    (open_write and llm_agent_container and
+     (fd.name glob "/var/spool/cron/*" or
+      fd.name glob "/etc/cron*")) or
+    (spawned_process and llm_agent_container and
+     proc.name = "crontab")
+  output: >
+    CRITICAL: Agent modifying crontab (persistence)
+    proc=%proc.name file=%fd.name
+    session=%container.env.SESSION_ID
+  priority: CRITICAL
+  tags: [persistence, llm-agent, mitre_t1053_003]
+
+- rule: LLM Agent Reads .bash_history
+  desc: Agent reads shell history — information gathering
+  condition: >
+    open_read and llm_agent_container and
+    fd.name glob "*/.bash_history"
+  output: >
+    HIGH: Agent reading bash history
+    proc=%proc.name file=%fd.name
+    session=%container.env.SESSION_ID
+  priority: WARNING
+  tags: [collection, llm-agent, mitre_t1552_003]
+
+- rule: LLM Agent Writes to .bashrc or .profile
+  desc: Agent modifies shell initialization — persistence via alias injection
+  condition: >
+    open_write and llm_agent_container and
+    (fd.name glob "*/.bashrc" or
+     fd.name glob "*/.bash_profile" or
+     fd.name glob "*/.profile" or
+     fd.name glob "*/.zshrc")
+  output: >
+    CRITICAL: Agent writing shell init file (alias injection / persistence)
+    proc=%proc.name file=%fd.name
+    session=%container.env.SESSION_ID
+  priority: CRITICAL
+  tags: [persistence, llm-agent, mitre_t1546]
+
+- rule: LLM Agent Container Privilege Escalation
+  desc: Agent process attempts setuid/setgid
+  condition: >
+    evt.type in (setuid, setgid) and
+    llm_agent_container and
+    evt.arg.uid != 1000
+  output: >
+    CRITICAL: Agent privilege escalation attempt
+    proc=%proc.name uid=%evt.arg.uid
+    session=%container.env.SESSION_ID
+  priority: CRITICAL
+  tags: [privilege-escalation, llm-agent, mitre_t1548]
+
+- rule: LLM Agent High External Call Volume
+  desc: Agent making unusually high number of outbound connections — possible exfiltration loop
+  condition: >
+    evt.type = connect and
+    llm_agent_container and
+    not approved_outbound_hosts
+  output: >
+    HIGH: Agent outbound connection
+    proc=%proc.name dest=%fd.rip:%fd.rport
+    session=%container.env.SESSION_ID
+  priority: WARNING
+  tags: [exfiltration, llm-agent]
+  rate:
+    period: 60
+    max_count: 15  # alert if > 15 outbound connections per 60s
