@@ -10,7 +10,6 @@ A production-grade package for securing LLM agent runtime operations with tempor
 - [Running Tests](#running-tests)
 - [Project Structure](#project-structure)
 - [Contributing](#contributing)
-- [License](#license)
 
 ## Features
 - **Temporal Policy Enforcement**: Prevent dangerous sequences of operations (e.g., read file then fetch external URL)
@@ -175,6 +174,3 @@ verigrey/
 3. Commit your changes
 4. Push to the branch
 5. Open a pull request
-
-## License
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
