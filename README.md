@@ -1,6 +1,6 @@
 # Verigrey: LLM Agent Runtime Security Monitoring
 
-A production-grade package for securing LLM agent runtime operations with temporal policy enforcement, threat intelligence, audit trails, and anomaly detection.
+A package for securing LLM agent runtime operations with temporal policy enforcement, threat intelligence, audit trails, and anomaly detection.
 
 ## Table of Contents
 - [Features](#features)
